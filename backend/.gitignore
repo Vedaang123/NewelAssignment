@@ -1,0 +1,27 @@
+# Secrets and Credentials
+.env
+.env.local
+
+# Virtual Environments and Dependencies
+venv/
+env/
+node_modules/
+.next/
+
+# Local Databases and Vector Stores
+chroma_db/
+*.db
+
+# Data Files (Keep these local)
+*.csv
+*.pdf
+*.json
+
+# Python System Files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS specific files
+.DS_Store
+Thumbs.db
