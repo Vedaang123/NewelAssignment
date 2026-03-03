@@ -15,105 +15,93 @@ from langchain_community.vectorstores import Chroma
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_classic.chains.combine_documents import create_stuff_documents_chain 
 from langchain_classic.chains import create_retrieval_chain
-from langchain_community.document_loaders import CSVLoader
+from langchain_community.document_loaders import PyPDFLoader
 from langchain_core.tools import tool
 
 # --- 0. Setup and Configuration ---
 load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") 
-CSV_FILE = os.getenv("DATABASE_LOC", "alumni_data.csv")
-CHUNK_SIZE = 512
 K_RETRIEVAL = 3 
 
 if not GEMINI_API_KEY:
     print("FATAL ERROR: GEMINI_API_KEY not found.")
     exit(1)
 
-# --- JACCARD SIMILARITY ---
-def jaccard_similarity(text1: str, text2: str) -> float:
-    def tokenize(text):
-        words = re.findall(r'\b\w+\b', text.lower())
-        return set(words)
-    set1, set2 = tokenize(text1), tokenize(text2)
-    if not set1 and not set2: return 1.0 
-    intersection = len(set1.intersection(set2))
-    union = len(set1.union(set2))
-    return intersection / union if union > 0 else 0.0
-
-# --- 1. Define Tools ---
-class CalculateAverage(BaseModel):
-    numbers: List[float] = Field(..., description="Numerical values to be averaged.")
-
-@tool(args_schema=CalculateAverage)
-def calculate_average_experience(numbers: List[float]) -> str:
-    """Calculates the average experience from a list of years."""
-    if not numbers: return "Tool Error: No numerical data provided."
-    avg = sum(numbers) / len(numbers)
-    return f"The accurate calculated average is {avg:.2f} years."
-
-# --- 2. Initialization ---
-print("--- Initializing Dual-Brain RAG (CSV + Google Grounding) ---")
+# --- 1. Initialization ---
+print("--- Initializing Swiggy Financial RAG ---")
 
 try:
-    # BRAIN 1: The Local Data Expert (CSV + Math)
-    # temperature=0 makes it very precise for data retrieval
-    llm_data = ChatGoogleGenerativeAI(
+    # 1. Initialize Gemini Model (Strict mode)
+    llm = ChatGoogleGenerativeAI(
         model="gemini-2.5-flash", 
-        temperature=0,
+        temperature=0.1, # Crucial for financial data to prevent "creativity"
         api_key=GEMINI_API_KEY
     )
-    # Bind ONLY the custom tool to avoid schema conflicts
-    llm_data_with_tools = llm_data.bind_tools(tools=[calculate_average_experience])
 
-    # BRAIN 2: The Search Expert (Live Web)
-    # This instance ONLY handles Google Search to avoid the 400 error
-    llm_search = ChatGoogleGenerativeAI(
-        model="gemini-2.5-flash", 
-        temperature=0.7,
-        api_key=GEMINI_API_KEY
-    ).bind_tools(tools=[{"google_search": {}}])
-
-    # Indexing: Local Embeddings
+    # 2. Indexing: Local Embeddings & Vector Store
     embeddings = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2",
-        model_kwargs={'device': 'cpu'}
+        model_name="sentence-transformers/all-MiniLM-L6-v2"
     )
 
-    loader = CSVLoader(file_path=CSV_FILE)
-    documents = loader.load()
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=20)
-    splits = text_splitter.split_documents(documents)
+    PERSIST_DIR = "./chroma_db"
 
-    vectorstore = Chroma.from_documents(
-        documents=splits, 
-        embedding=embeddings,
-        persist_directory="./chroma_db"
-    )
+    if os.path.exists(PERSIST_DIR):
+        print(" -> Loading existing Vector Store from disk...")
+        vectorstore = Chroma(
+            persist_directory=PERSIST_DIR, 
+            embedding_function=embeddings,
+            collection_metadata={"hnsw:space": "cosine"} # Use cosine similarity
+        )
+    else:
+        print(" -> No existing DB found. Indexing PDF for the first time...")
+        loader = PyPDFLoader("data/SwiggyReport.pdf")
+        documents = loader.load()
+        
+        text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1000, 
+            chunk_overlap=200
+        )
+        splits = text_splitter.split_documents(documents)
+        
+        vectorstore = Chroma.from_documents(
+            documents=splits, 
+            embedding=embeddings, 
+            persist_directory=PERSIST_DIR,
+            collection_metadata={"hnsw:space": "cosine"}
+        )
+    
     retriever = vectorstore.as_retriever(search_kwargs={"k": K_RETRIEVAL})
-    
-    # Updated Prompt: Instruct the model to admit when it lacks data
+
+    # 3. Prompt Construction
     template = """
-    You are an expert alumni data assistant.
-    Use the provided CONTEXT to answer. 
-    
-    1. If a calculation is needed, use the calculate_average_experience tool.
-    2. If the answer is NOT in the context, you MUST say exactly: "I do not have this information in my local database."
-    
-    CONTEXT: {context}
-    QUESTION: {input}
+    You are a specialized Swiggy Financial Assistant. Your goal is to answer questions based ONLY on the provided context from the Swiggy Annual Report.
+
+    <context>
+    {context}
+    </context>
+
+    Question: {input}
+
+    Strict Rules:
+    1. If the answer is not in the context, state: 'I am sorry, but the Swiggy Annual Report does not provide information regarding this query.'
+    2. Do NOT use outside knowledge or the internet.
+    3. If calculations are requested, perform them using ONLY the numbers found in the context.
+    4. Cite the page numbers found in the metadata if possible.
     """
     prompt = ChatPromptTemplate.from_template(template)
-    document_chain = create_stuff_documents_chain(llm_data_with_tools, prompt)
+    
+    # 4. Chain Construction
+    document_chain = create_stuff_documents_chain(llm, prompt)
     rag_chain = create_retrieval_chain(retriever, document_chain)
     
-    print(" -> Dual-Brain RAG Chain ready.")
+    print(" -> RAG Pipeline Online.")
 
 except Exception as e:
-    print(f"An error occurred during RAG initialization: {e}")
+    print(f"Initialization Failed: {e}")
     exit(1)
 
-# --- 3. FastAPI Setup ---
-app = FastAPI(title="Alumni RAG API")
+# --- 2. FastAPI Setup ---
+app = FastAPI(title="Swiggy RAG API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 class QueryRequest(BaseModel):
@@ -121,38 +109,48 @@ class QueryRequest(BaseModel):
 
 class QueryResponse(BaseModel):
     answer: str
-    context: list[str]
-    jaccard_similarity: float
-    source: str # Added to show where the answer came from
+    sources: List[str]
+    confidence_score: float
 
 @app.post("/query", response_model=QueryResponse)
 async def execute_query(request: QueryRequest):
     try:
-        # STEP 1: Try the Local CSV Data
-        response = await rag_chain.ainvoke({"input": request.query})
+        # 1. Debugging: See the query in the terminal
+        print(f"--- Incoming Query: {request.query} ---")
+        
+        # 2. Execute Chain (Synchronous call to be safe)
+        response = rag_chain.invoke({"input": request.query})
+        
         answer = response.get('answer', '')
         context_docs = response.get('context', [])
-        
-        source = "Local CSV Database"
-        
-        # STEP 2: Fallback to Google Search if Local Data is missing
-        if "i do not have this information" in answer.lower():
-            print(f" -> Local data missing for: {request.query}. Triggering Google Search...")
-            search_result = await llm_search.ainvoke(request.query)
-            answer = search_result.content
-            source = "Google Live Search"
 
-        # Calculate Jaccard for context (if available)
-        score = 0.0
+        # 3. Safe Formatting of Sources
+        sources = []
+        for i, doc in enumerate(context_docs):
+            page_num = doc.metadata.get('page', 'Unknown')
+            snippet = doc.page_content[:150].replace('\n', ' ')
+            sources.append(f"Source {i+1} (Page {page_num}): {snippet}...")
+
+        # 4. Confidence Score Logic (Using Semantic Cosine Similarity)
+        confidence_score = 0.0
         if context_docs:
-            score = jaccard_similarity(request.query, context_docs[0].page_content)
+            # Manually get the distance score for the best match
+            results_with_scores = vectorstore.similarity_search_with_score(request.query, k=1)
+            if results_with_scores:
+                # distance ranges from 0 (perfect) to ~1+ (irrelevant)
+                distance = results_with_scores[0][1]
+                # Convert cosine distance to similarity score
+                confidence_score = max(0, 1 - distance)
 
+        print("--- Query Successful ---")
         return QueryResponse(
             answer=answer,
-            context=[doc.page_content for doc in context_docs],
-            jaccard_similarity=score,
-            source=source
+            sources=sources,
+            confidence_score=round(confidence_score, 3)
         )
+
     except Exception as e:
-        print(f"Query Error: {e}")
+        print(f"CRITICAL ERROR: {str(e)}") 
+        import traceback
+        traceback.print_exc() 
         raise HTTPException(status_code=500, detail=str(e))

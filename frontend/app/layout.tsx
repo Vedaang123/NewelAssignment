@@ -13,8 +13,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Alumni RAG Platform",
-  description: "VJTI Alumni Data Assistant",
+  title: "Swiggy Intel RAG",
+  description: "Financial Analysis Tool for Swiggy Annual Report",
 };
 
 export default function RootLayout({

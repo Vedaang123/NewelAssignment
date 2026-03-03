@@ -16,7 +16,7 @@ from langchain_community.vectorstores import Chroma
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_classic.chains.combine_documents import create_stuff_documents_chain 
 from langchain_classic.chains import create_retrieval_chain
-from langchain_community.document_loaders import CSVLoader
+from langchain_community.document_loaders import PyPDFLoader
 
 # Tool Calling Imports
 from langchain_core.tools import tool
@@ -63,7 +63,7 @@ try:
     # 1. Initialize LLM and Embeddings
     llm = ChatGoogleGenerativeAI(
         model="gemini-2.5-flash", 
-        temperature=0.1,
+        temperature=0,
         api_key=GEMINI_API_KEY,
         client_options={"api_key": GEMINI_API_KEY}
     )
@@ -78,9 +78,13 @@ try:
     )
 
     # 2. Data Loading and Chunking
-    loader = CSVLoader(file_path=CSV_FILE)
+    loader = PyPDFLoader("data/swiggy_annual_report.pdf")
     documents = loader.load()
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=20)
+    text_splitter = RecursiveCharacterTextSplitter(
+    chunk_size=1000, 
+    chunk_overlap=150,
+    separators=["\n\n", "\n", " ", ""]
+)
     splits = text_splitter.split_documents(documents)
     print(f" -> Documents split into {len(splits)} chunks.")
 
@@ -90,24 +94,23 @@ try:
     retriever = vectorstore.as_retriever(search_kwargs={"k": K_RETRIEVAL})
     print(f" -> Embeddings stored in {round(time.time() - start_time, 2)} seconds.")
 
-    # 4. RAG Chain Construction
+    # The prompt must have {context} and {input} variables
     template = """
-You are an expert alumni data assistant. Your goal is to provide accurate and helpful answers.
-Use the following pieces of retrieved alumni data (context) to formulate your answer.
+    You are a specialized Swiggy Financial Assistant. Your goal is to answer questions based ONLY on the provided context from the Swiggy Annual Report.
 
-1. Calculation (Tool Use): If the user's question explicitly asks for a **calculation** (like average, total, or sum), you MUST first extract the relevant numerical values (e.g., 'years of experience', 'graduation year') from the 'Retrieved Alumni Data'. Then, call the provided tool(s) to perform the computation accurately. DO NOT perform the math yourself.
-2. Factual Answer: For all other questions (e.g., 'Who knows Python?', 'List all 2023 graduates'), answer directly from the 'Retrieved Alumni Data'.
-3. Missing Information: If the necessary information (data for calculation or facts) is not present in the context, politely state that you cannot find the answer in the alumni database.
+    <context>
+    {context}
+    </context>
 
-Retrieved Alumni Data:
-{context}
+    Question: {input}
 
-Question: {input}
-"""
+    If the answer is not contained within the context, state: 'I am sorry, but the Swiggy Annual Report does not provide information regarding this query.'
+    Do NOT use any outside knowledge. If calculations are needed, use the numbers provided in the context.
+    """
     prompt = ChatPromptTemplate.from_template(template)
     
     # Use the LLM with the bound tools in the document chain
-    document_chain = create_stuff_documents_chain(llm_with_tools, prompt)
+    document_chain = create_stuff_documents_chain(llm, prompt)
     rag_chain = create_retrieval_chain(retriever, document_chain)
     print(" -> RAG Chain constructed successfully with Tool Calling enabled.")
 
